@@ -1,0 +1,187 @@
+package de.smarthome.volt;
+
+import javax.swing.*;
+import java.awt.*;
+import java.awt.datatransfer.*;
+import java.awt.event.*;
+import java.net.*;
+import java.net.http.*;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.*;
+
+public class VoltBigChat {
+    public static volatile boolean busy = false;
+    private static volatile long startMs = 0L;
+    private static volatile boolean buildMode = false;
+    private static volatile String activeKnowledge = "";
+    private static int tickerX = 1600;
+    private static String getLiveFilesMsg() { try { return " >>> LIVE-MODULE (src): " + String.join(" | ", java.nio.file.Files.list(java.nio.file.Path.of("F:\\SmartHome\\volt_engine\\src\\main\\java\\de\\smarthome\\volt")).map(p -> p.getFileName().toString()).filter(n -> n.endsWith(".java")).sorted().toList()) + " <<< "; } catch (Exception e) { return " >>> JAVOLT ENGINE 5.2 <<< "; } } private static final String TICKER_MSG = " >>> PS C:\\Kuehlschrank> Get-ChildItem -Path 'C:\\Kuehlschrank\\Bier' -Filter '*.kalt' | Invoke-Item // STATUS: 200 OK (EISKALT) // DIAGNOSE: SPRICHT JETZT FLIESSEND JAVANISCH <<< ";
+    static {
+        SwingUtilities.invokeLater(() -> {
+            JFrame f = new JFrame("JAVOLT OS // JAVOLT ENGINE 5.2 // UNIFIED STUDIO & CODER ENGINE");
+            f.setSize(1360, 820);
+            f.setExtendedState(JFrame.MAXIMIZED_BOTH);
+            f.setLayout(new BorderLayout(8, 8)); try { f.setIconImage(VoltIconFactory.createIcon(64)); } catch (Throwable ignored) {}
+            f.getContentPane().setBackground(new Color(10, 14, 28));
+
+            JPanel topWrapper = new JPanel(new BorderLayout());
+            JPanel nav = new JPanel(new GridLayout(2, 1, 0, 2)); JPanel r1 = new JPanel(new FlowLayout(FlowLayout.LEFT, 8, 4)); JPanel r2 = new JPanel(new FlowLayout(FlowLayout.LEFT, 8, 4)); r1.setBackground(new Color(14, 20, 40)); r2.setBackground(new Color(14, 20, 40)); nav.add(r1); nav.add(r2);
+            nav.setBackground(new Color(14, 20, 40));
+            nav.setBorder(BorderFactory.createMatteBorder(0, 0, 1, 0, new Color(0, 210, 255)));
+
+            JLabel brand = new JLabel("JAVOLT ENGINE 5.2");
+            brand.setFont(new Font("Consolas", Font.BOLD, 18));
+            brand.setForeground(new Color(255, 210, 40));
+
+            JButton btnMode = createBtn("MODUS: CHAT", new Color(0, 220, 255)); JButton btnRole = createBtn("CODER: CO-PILOT", new Color(190, 140, 255));
+            JButton btnWatch = createBtn("WATCH: AUS", new Color(80, 255, 160)); JButton btnSearch = createBtn("WEB-SUCHE", new Color(100, 220, 255)); JButton btnSandboxGo = createBtn("ABLAGE -> BAUEN (0)", new Color(255, 190, 60));
+            JButton btnCoder = createBtn("VOLT-CODER", new Color(255, 160, 40)); JLabel liveFilesIcon = new JLabel(" [LIVE: 44 DATEIEN | 3118 ZEILEN | IDLE] "); liveFilesIcon.setFont(new Font("Consolas", Font.BOLD, 13)); liveFilesIcon.setForeground(new Color(255, 210, 40)); liveFilesIcon.setBorder(BorderFactory.createCompoundBorder(BorderFactory.createLineBorder(new Color(255, 210, 40), 1), BorderFactory.createEmptyBorder(4, 10, 4, 10)));
+            JButton btnHolyFix = createBtn("JAVA-HOLY-FIX", new Color(255, 90, 140));
+            JButton btnReset = createBtn("RESET", new Color(180, 190, 210));
+            JLabel knowledgeBadge = new JLabel("WISSEN: 0 Zeichen");
+            knowledgeBadge.setFont(new Font("Consolas", Font.PLAIN, 13));
+            knowledgeBadge.setForeground(new Color(120, 220, 180));
+
+            r1.add(brand); r1.add(btnMode); r1.add(btnRole); btnWatch.setVisible(false); r1.add(btnSearch); JButton btnWled = new JButton("WLED-SYNC"); btnWled.setOpaque(true); btnWled.setFont(new Font("Consolas", Font.BOLD, 12)); btnWled.setBackground(new Color(16, 26, 46)); btnWled.setForeground(new Color(0, 235, 255)); btnWled.setFocusPainted(false); btnWled.setBorder(BorderFactory.createCompoundBorder(BorderFactory.createLineBorder(new Color(0, 235, 255), 1), BorderFactory.createEmptyBorder(4, 10, 4, 10)));  VoltMediaContextEngine.attachButton(btnWled); r1.add(btnWled); JButton btnColor = new JButton("FARBE: AMBILIGHT (BILD)"); btnColor.setOpaque(true); btnColor.setFont(new Font("Consolas", Font.BOLD, 12)); btnColor.setBackground(new Color(16, 26, 46)); btnColor.setForeground(new Color(255, 200, 70)); btnColor.setFocusPainted(false); btnColor.setBorder(BorderFactory.createCompoundBorder(BorderFactory.createLineBorder(new Color(255, 200, 70), 1), BorderFactory.createEmptyBorder(4, 10, 4, 10))); btnColor.addActionListener(e -> btnColor.setText("FARBE: " + VoltWledZoneMapper.nextPalette())); r1.add(btnColor); r1.add(VoltSystemMaintainer.createRollbackButton(null)); r1.add(btnSandboxGo);
+            r2.add(btnCoder); r2.add(liveFilesIcon); r2.add(btnHolyFix); r2.add(btnReset); knowledgeBadge.setVisible(false);
+
+            JPanel tickerPanel = new JPanel() {
+                protected void paintComponent(Graphics g) {
+                    Graphics2D g2 = (Graphics2D) g;
+                    g2.setColor(new Color(12, 10, 28));
+                    g2.fillRect(0, 0, getWidth(), getHeight());
+                    g2.setRenderingHint(RenderingHints.KEY_TEXT_ANTIALIASING, RenderingHints.VALUE_TEXT_ANTIALIAS_ON);
+                    g2.setFont(new Font("Consolas", Font.BOLD, 17));
+                    g2.setColor(new Color(255, 210, 40));
+                    g2.drawString(getLiveFilesMsg(), tickerX, 21);
+                }
+            };
+            tickerPanel.setPreferredSize(new Dimension(1200, 30));
+            tickerPanel.setVisible(false);
+            new Timer(16, e -> { if (tickerPanel.isVisible()) { tickerX -= 3; if (tickerX < -9500) tickerX = tickerPanel.getWidth(); tickerPanel.repaint(); } }).start();
+
+            topWrapper.add(nav, BorderLayout.NORTH);
+            topWrapper.add(tickerPanel, BorderLayout.SOUTH);
+            f.add(topWrapper, BorderLayout.NORTH);
+            JTextArea out = new JTextArea();
+            out.setEditable(false); out.append("[J.A.R.V.I.S. SYSTEM-MAINTAINER AKTIV] Brainstorming & Safe-Patch-Guard bereit.\n"); out.setLineWrap(true); out.setWrapStyleWord(true);
+            out.setFont(new Font("Consolas", Font.BOLD, 16));
+            out.setBackground(new Color(10, 14, 28)); out.setForeground(new Color(0, 240, 255));
+            out.setBorder(BorderFactory.createEmptyBorder(12, 16, 12, 16));
+            out.setText("=== JAVOLT OS // JAVOLT ENGINE 5.2 // UNIFIED STUDIO & CODER ENGINE ===\n[+] Browser-Knowledge-Intake, Brainstorm & Auto-Sandbox vereint!\n\n");
+
+            JPanel centerSplit = new JPanel(new BorderLayout(8, 8));
+            centerSplit.setBackground(new Color(10, 14, 28));
+            centerSplit.add(new JScrollPane(out), BorderLayout.CENTER);
+            try { centerSplit.add(new VoltSpark3DRenderer(), BorderLayout.EAST); } catch (Throwable ignored) {}
+            f.add(centerSplit, BorderLayout.CENTER);
+
+            JPanel bottom = new JPanel(new BorderLayout(6, 6));
+            bottom.setBackground(new Color(10, 14, 28));
+            JTextArea in = new JTextArea(7, 60);
+            in.setLineWrap(true); in.setWrapStyleWord(true);
+            in.setFont(new Font("Consolas", Font.BOLD, 16));
+            in.setBackground(new Color(18, 24, 46)); in.setForeground(new Color(255, 220, 60));
+            in.setCaretColor(Color.WHITE);
+            in.setBorder(BorderFactory.createLineBorder(new Color(255, 200, 40), 2));
+            JLabel status = new JLabel(" [JOS // JE 5.2 BEREIT] ENTER = Senden | SHIFT+ENTER = Neue Zeile");
+            status.setFont(new Font("Consolas", Font.BOLD, 14)); status.setForeground(new Color(0, 240, 255));
+            bottom.add(new JScrollPane(in), BorderLayout.CENTER); bottom.add(status, BorderLayout.SOUTH);
+            f.add(bottom, BorderLayout.SOUTH);
+
+            String[] roles = {"CO-PILOT", "WLED-SMART-CODER", "AUDIO-DSP-CODER", "LINUX-NODE-CODER"}; int[] rIdx = {0}; btnRole.addActionListener(e -> { rIdx[0] = (rIdx[0] + 1) % roles.length; VoltCoderRouter.activeProfile = roles[rIdx[0]]; btnRole.setText("CODER: " + roles[rIdx[0]]); }); btnMode.addActionListener(e -> { buildMode = !buildMode; btnMode.setText(buildMode ? "MODUS: BAUEN" : "MODUS: CHAT"); btnMode.setForeground(buildMode ? new Color(255, 210, 40) : new Color(0, 220, 255)); });
+            btnCoder.addActionListener(e -> SwingUtilities.invokeLater(() -> new VoltStudio().setVisible(true))); new Timer(1500, e -> { try { var fs = java.nio.file.Files.walk(java.nio.file.Path.of("F:\\SmartHome\\volt_engine\\src")).filter(p -> p.toString().endsWith(".java")).toList(); long ln = 0; for (var p : fs) ln += java.nio.file.Files.readAllLines(p).size(); liveFilesIcon.setText(" [LIVE: " + fs.size() + " DATEIEN | " + ln + " ZEILEN | " + (busy ? "SCHREIBT..." : "BEREIT") + "] "); } catch (Exception ignored) {} }).start();
+            btnHolyFix.addActionListener(e -> { try { new ProcessBuilder("powershell.exe", "-ExecutionPolicy", "Bypass", "-File", "F:\\SmartHome\\volt_engine\\JAVA-HOLY-FIX.ps1").start(); } catch (Exception ignored) {} });
+            btnReset.addActionListener(e -> { out.setText("=== JAVOLT ENGINE 5.2 RESET ===\n\n"); activeKnowledge = ""; knowledgeBadge.setText("WISSEN: 0 Zeichen"); VoltIdeaPipeline.drainIdeas(); btnSandboxGo.setText("ABLAGE -> BAUEN (0)"); });
+            boolean[] watchOn = {false}; String[] lastClip = {""}; new Timer(1200, e -> { if (!watchOn[0]) return; try { String c = (String) Toolkit.getDefaultToolkit().getSystemClipboard().getData(DataFlavor.stringFlavor); if (c != null && c.trim().length() > 15 && !c.equals(lastClip[0])) { lastClip[0] = c; String assigned = VoltIdeaPipeline.ingestAndRoute(c); btnRole.setText("CODER: " + assigned); btnSandboxGo.setText("ABLAGE -> BAUEN (" + VoltIdeaPipeline.count() + ")"); out.append("[AUTO-WATCH -> " + assigned + "] Idee aus Browser validiert & in Ablage gelegt!\n\n"); } } catch (Exception ignored) {} }).start(); btnSearch.addActionListener(e -> { String topic = in.getText().trim().isEmpty() ? VoltCoderRouter.activeProfile + " Java 25 implementation" : in.getText().trim(); out.append("[WEB-SUCHE] Suche Ideen zu: " + topic + "...\n"); new Thread(() -> { String res = VoltWebReader.searchTopic(topic); if (!res.isEmpty()) { String c = VoltIdeaPipeline.ingestAndRoute(res); SwingUtilities.invokeLater(() -> { btnSandboxGo.setText("ABLAGE -> BAUEN (" + VoltIdeaPipeline.count() + ")"); out.append("[GEFUNDEN -> " + c + "] Frische Ideen validiert & in Ablage gelegt!\n\n"); }); } }).start(); }); btnWatch.addActionListener(e -> { watchOn[0] = !watchOn[0]; btnWatch.setText(watchOn[0] ? "WATCH: AKTIV" : "WATCH: AUS"); });  ActionListener dummy = (e -> {
+                try {
+                    String clip = (String) Toolkit.getDefaultToolkit().getSystemClipboard().getData(DataFlavor.stringFlavor);
+                    if (clip != null && !clip.isBlank()) {
+                        activeKnowledge = clip.trim().length() > 1800 ? clip.trim().substring(0, 1800) : clip.trim();
+                        knowledgeBadge.setText("WISSEN: " + activeKnowledge.length() + " Zeichen aktiv");
+                        Path kp = Path.of("F:\\SmartHome\\volt_engine\\config\\volt_knowledge.jsonl");
+                        Files.createDirectories(kp.getParent());
+                        Files.writeString(kp, "{\"ts\":" + System.currentTimeMillis() + ",\"k\":\"" + activeKnowledge.replace("\\", "\\\\").replace("\"", "'").replace("\r", "").replace("\n", " ") + "\"}\n", StandardOpenOption.CREATE, StandardOpenOption.APPEND);
+                        out.append("[KNOWLEDGE INTAKE] " + activeKnowledge.length() + " Zeichen aus Browser/Clipboard geladen!\n\n");
+                    }
+                } catch (Exception ex) { status.setText(" [INTAKE] Zwischenablage leer."); }
+            });
+
+            final char[] spin = {'|', '/', '-', '\\'};
+            new Timer(180, e -> {
+                if (busy) {
+                    long sec = (System.currentTimeMillis() - startMs) / 1000L;
+                    status.setText(" [" + spin[(int)((System.currentTimeMillis()/180L)%4)] + "] JE 5.2 RECHNET [" + "=".repeat((int)((sec%12)+1)) + ">] " + sec + "s");
+                }
+            }).start();
+
+            Runnable sendAction = () -> {
+                String q = in.getText().trim();
+                if (q.isEmpty() || busy) return;
+                in.setText("");
+                if (q.equalsIgnoreCase("neu") || q.equalsIgnoreCase("reset")) { btnReset.doClick(); return; }
+                busy = true; startMs = System.currentTimeMillis();
+                out.append("DU: " + q + "\n\n");
+                wledPulse("{\"on\":true,\"bri\":255,\"seg\":[{\"col\":[[255,190,0],[0,200,255]],\"fx\":43,\"sx\":220}]}");
+                String fullPrompt = activeKnowledge.isEmpty() ? q : ("Kontext-Wissen:\n" + activeKnowledge + "\n\nAufgabe:\n" + q);
+                boolean forceBuild = buildMode;
+                new Thread(() -> {
+                    try {
+                        String rawJson = VoltCoderRouter.dispatchTask("JAVOLT ENGINE", fullPrompt, forceBuild);
+                        String audit = extractJson(rawJson, "audit");
+                        String ans = extractJson(rawJson, "output");
+                        long sec = (System.currentTimeMillis() - startMs) / 1000L;
+                        savePipeline(q, ans);
+                        SwingUtilities.invokeLater(() -> { out.append("JAVOLT ENGINE: " + ans + "\n------------------------------------------------------------\n\n"); out.setCaretPosition(out.getDocument().getLength()); status.setText(" [" + sec + "s | " + audit + "]"); busy = false; });
+                        wledPulse("{\"on\":true,\"bri\":220,\"seg\":[{\"col\":[[0,255,140],[255,210,0]],\"fx\":0}]}");
+                    } catch (Exception ex) { SwingUtilities.invokeLater(() -> { out.append("[FEHLER] " + ex.getMessage() + "\n\n"); busy = false; }); }
+                }).start();
+            };
+            in.addKeyListener(new KeyAdapter() {
+                public void keyPressed(KeyEvent e) {
+                    if (e.getKeyCode() == KeyEvent.VK_ENTER && !e.isShiftDown()) { e.consume(); sendAction.run(); }
+                }
+            });
+            btnSandboxGo.addActionListener(e -> { String ideas = VoltIdeaPipeline.drainIdeas(); if (ideas.isEmpty() || busy) return; btnSandboxGo.setText("ABLAGE -> BAUEN (0)"); buildMode = true; btnMode.setText("MODUS: BAUEN"); in.setText("Validiere und baue aus diesen gesammelten Ideen eine saubere Java-25-Klasse ohne externe Abhaengigkeiten:\n" + ideas); sendAction.run(); }); try { VoltStartupSplash.showAndPlay(); } catch (Throwable ignored) {}
+            f.setVisible(true);
+            in.requestFocusInWindow();
+        });
+    }
+
+    private static JButton createBtn(String text, Color fg) {
+        JButton b = new JButton(text);
+        b.setFont(new Font("Consolas", Font.BOLD, 13));
+        b.setBackground(new Color(22, 30, 58)); b.setForeground(fg); b.setFocusPainted(false);
+        b.setBorder(BorderFactory.createCompoundBorder(BorderFactory.createLineBorder(fg, 1), BorderFactory.createEmptyBorder(4, 10, 4, 10)));
+        return b;
+    }
+
+    private static String extractJson(String json, String key) {
+        String pat = "\"" + key + "\":\"";
+        int i = json.indexOf(pat);
+        if (i < 0) return "";
+        StringBuilder sb = new StringBuilder(); boolean esc = false;
+        for (int p = i + pat.length(); p < json.length(); p++) {
+            char c = json.charAt(p);
+            if (esc) { if (c == 'n') sb.append('\n'); else if (c == 't') sb.append('\t'); else if (c != 'r') sb.append(c); esc = false; }
+            else if (c == '\\') esc = true;
+            else if (c == '"') break;
+            else sb.append(c);
+        }
+        try { return new String(sb.toString().getBytes(StandardCharsets.ISO_8859_1), StandardCharsets.UTF_8); } catch (Exception e) { return sb.toString(); }
+    }
+
+    private static void savePipeline(String prompt, String answer) {
+        try {
+            Path p = Path.of("F:\\SmartHome\\volt_engine\\config\\chat_pipeline.jsonl");
+            Files.createDirectories(p.getParent());
+            Files.writeString(p, "{\"ts\":" + System.currentTimeMillis() + ",\"du\":\"" + prompt.replace("\\", "\\\\").replace("\"", "'").replace("\n", " ") + "\",\"vf\":\"" + answer.replace("\\", "\\\\").replace("\"", "'").replace("\n", " ") + "\"}\n", StandardOpenOption.CREATE, StandardOpenOption.APPEND);
+        } catch (Throwable ignored) {}
+    }
+
+    private static void wledPulse(String json) {
+        try { HttpClient.newHttpClient().sendAsync(HttpRequest.newBuilder(URI.create("http://wled.local")).header("Content-Type", "application/json").POST(HttpRequest.BodyPublishers.ofString(json)).build(), HttpResponse.BodyHandlers.discarding()); } catch (Throwable ignored) {}
+    }
+
+ public static void main(String[] args) { }
+}

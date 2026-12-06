@@ -1,0 +1,258 @@
+package de.smarthome.volt;
+
+import jdk.incubator.vector.*;
+import java.lang.foreign.*;
+import java.nio.ByteOrder;
+import java.nio.file.*;
+import java.util.*;
+import java.util.concurrent.ForkJoinPool;
+import java.util.stream.IntStream;
+
+public class VoltTransformerForward {
+    private static GgufModelLoader model;
+    private static GgufTokenizer tokenizer;
+    private static Arena modelArena;
+    private static ForkJoinPool pool;
+    private static float[][] keyCache;
+    private static float[][] valueCache;
+    private static int ffnDim = 13824;
+    private static final int MAX_SEQ = 1024;
+    private static final VectorSpecies<Float> F512 = FloatVector.SPECIES_512;
+    private static final ValueLayout.OfShort LE_SHORT = ValueLayout.JAVA_SHORT_UNALIGNED.withOrder(ByteOrder.LITTLE_ENDIAN);
+
+    public static synchronized void ensureLoaded() throws Exception {
+        if (model != null) return;
+        Path blobsDir = Path.of("F:\\SmartHome\\volt_models\\blobs");
+        Path ggufBlob = Files.list(blobsDir)
+                .filter(p -> p.getFileName().toString().startsWith("sha256-"))
+                .filter(p -> p.toFile().length() > 500_000_000L)
+                .min(Comparator.comparingLong(p -> p.toFile().length()))
+                .orElseThrow(() -> new RuntimeException("Kein GGUF-Blob gefunden"));
+        modelArena = Arena.ofShared();
+        model = new GgufModelLoader(ggufBlob, modelArena);
+        tokenizer = new GgufTokenizer();
+        tokenizer.loadFromGguf(ggufBlob);
+        pool = new ForkJoinPool(Runtime.getRuntime().availableProcessors());
+ VulkanMatMulAccelerator.init();
+        GgufModelLoader.TensorInfo gate0 = model.tensors.get("blk.0.ffn_gate.weight");
+        if (gate0 != null && gate0.d1() > 0) ffnDim = (int) gate0.d1();
+        int kvDim = (model.dim / model.nHeads) * model.nKvHeads;
+        keyCache = new float[model.nLayers][MAX_SEQ * kvDim];
+        valueCache = new float[model.nLayers][MAX_SEQ * kvDim];
+    }
+
+    private static void readRowAuto(GgufModelLoader.TensorInfo t, int row, float[] out, int cols) {
+        MemorySegment w = t.data();
+        if (t.ggmlType() == 1) {
+            long off = (long) row * cols * 2L;
+            for (int i = 0; i < cols; i++) out[i] = Float.float16ToFloat(w.get(LE_SHORT, off + i * 2L));
+        } else if (t.ggmlType() == 14) {
+            int blocks = cols / 256;
+            long rowOff = (long) row * blocks * 210L;
+            for (int b = 0; b < blocks; b++) {
+                long bOff = rowOff + b * 210L;
+                float d = Float.float16ToFloat(w.get(LE_SHORT, bOff + 208));
+                for (int n = 0; n < 256; n += 128) {
+                    int idx = n / 128;
+                    for (int l = 0; l < 32; l++) {
+                        int is = l / 16;
+                        int ql1 = w.get(ValueLayout.JAVA_BYTE, bOff + idx * 64 + l) & 0xFF;
+                        int ql2 = w.get(ValueLayout.JAVA_BYTE, bOff + idx * 64 + l + 32) & 0xFF;
+                        int qh = w.get(ValueLayout.JAVA_BYTE, bOff + 128 + idx * 32 + l) & 0xFF;
+                        int q1 = ((ql1 & 0xF) | (((qh >> 0) & 3) << 4)) - 32;
+                        int q2 = ((ql2 & 0xF) | (((qh >> 2) & 3) << 4)) - 32;
+                        int q3 = ((ql1 >> 4) | (((qh >> 4) & 3) << 4)) - 32;
+                        int q4 = ((ql2 >> 4) | (((qh >> 6) & 3) << 4)) - 32;
+                        out[b * 256 + n + l] = d * w.get(ValueLayout.JAVA_BYTE, bOff + 192 + idx * 8 + is) * q1;
+                        out[b * 256 + n + l + 32] = d * w.get(ValueLayout.JAVA_BYTE, bOff + 192 + idx * 8 + is + 2) * q2;
+                        out[b * 256 + n + l + 64] = d * w.get(ValueLayout.JAVA_BYTE, bOff + 192 + idx * 8 + is + 4) * q3;
+                        out[b * 256 + n + l + 96] = d * w.get(ValueLayout.JAVA_BYTE, bOff + 192 + idx * 8 + is + 6) * q4;
+                    }
+                }
+            }
+        } else {
+            int blocks = cols / 256;
+            long rowOff = (long) row * blocks * 144L;
+            for (int b = 0; b < blocks; b++) {
+                long bOff = rowOff + b * 144L;
+                float d = Float.float16ToFloat(w.get(LE_SHORT, bOff));
+                float dmin = Float.float16ToFloat(w.get(LE_SHORT, bOff + 2));
+                for (int sb = 0; sb < 8; sb++) {
+                    int sc = w.get(ValueLayout.JAVA_BYTE, bOff + 4 + (sb < 4 ? sb : sb + 4)) & 0x3F;
+                    int mn = w.get(ValueLayout.JAVA_BYTE, bOff + 4 + (sb < 4 ? sb + 4 : sb + 4)) & 0x3F;
+                    long qOff = bOff + 16 + (sb / 2) * 32L;
+                    for (int i = 0; i < 32; i++) {
+                        int qb = w.get(ValueLayout.JAVA_BYTE, qOff + i) & 0xFF;
+                        int q = (sb % 2 == 0) ? (qb & 0x0F) : (qb >>> 4);
+                        out[b * 256 + sb * 32 + i] = d * sc * q - dmin * mn;
+                    }
+                }
+            }
+        }
+    }
+
+    private static float dotAvx512(float[] a, float[] b, int n) {
+        FloatVector acc = FloatVector.zero(F512);
+        int i = 0;
+        for (; i <= n - F512.length(); i += F512.length()) {
+            acc = FloatVector.fromArray(F512, a, i).fma(FloatVector.fromArray(F512, b, i), acc);
+        }
+        float sum = acc.reduceLanes(VectorOperators.ADD);
+        for (; i < n; i++) sum += a[i] * b[i];
+        return sum;
+    }
+
+    private static void addBias(float[] vec, String name, int size) {
+        GgufModelLoader.TensorInfo b = model.tensors.get(name);
+        if (b != null && b.data().byteSize() >= (long) size * 4) {
+            for (int i = 0; i < size; i++) vec[i] += b.data().getAtIndex(ValueLayout.JAVA_FLOAT, i);
+        }
+    }
+
+    private static final java.util.concurrent.ConcurrentHashMap<String, float[]> DEQUANT_CACHE = new java.util.concurrent.ConcurrentHashMap<>();
+     private static void matmul(float[] out, float[] x, String name, int rows, int cols) throws Exception {
+        float[] cachedW = DEQUANT_CACHE.get(name);
+        if (cachedW != null) {
+            java.util.stream.IntStream.range(0, rows).parallel().forEach(r -> {
+                int off = r * cols;
+                float sum = 0f;
+                int i = 0;
+                for (; i <= cols - 8; i += 8) {
+                    sum += cachedW[off+i]*x[i] + cachedW[off+i+1]*x[i+1] + cachedW[off+i+2]*x[i+2] + cachedW[off+i+3]*x[i+3]
+                         + cachedW[off+i+4]*x[i+4] + cachedW[off+i+5]*x[i+5] + cachedW[off+i+6]*x[i+6] + cachedW[off+i+7]*x[i+7];
+                }
+                for (; i < cols; i++) sum += cachedW[off + i] * x[i];
+                out[r] = sum;
+            });
+            return;
+        }
+        GgufModelLoader.TensorInfo t = model.tensors.get(name);
+        if (t == null) { Arrays.fill(out, 0, rows, 0f); return; }
+        if (t.ggmlType() == 12) { if (VoltRx9060GpuKernel.tryGpuMatVec(t.data(), x, out, rows, cols)) return;
+            Q4KZen5Kernel.matVecQ4K(pool, t.data(), x, out, rows, cols);
+        } else {
+            ThreadLocal<float[]> tls = ThreadLocal.withInitial(() -> new float[cols]);
+            IntStream.range(0, rows).parallel().forEach(r -> {
+                float[] rb = tls.get();
+                readRowAuto(t, r, rb, cols);
+                out[r] = dotAvx512(rb, x, cols);
+            });
+        }
+    }
+    private static float[] readNormWeight(String name, int size) {
+        float[] w = new float[size];
+        Arrays.fill(w, 1.0f);
+        GgufModelLoader.TensorInfo t = model.tensors.get(name);
+        if (t != null && t.data().byteSize() >= (long) size * 4) {
+            for (int i = 0; i < size; i++) w[i] = t.data().getAtIndex(ValueLayout.JAVA_FLOAT, i);
+        }
+        return w;
+    }
+
+    private static int forwardToken(int token, int pos, float[] x, float[] xb, float[] q, float[] k, float[] v,
+                                    float[] attOut, float[] hb, float[] hb2, float[] logits, Set<Integer> seen) throws Exception {
+        int dim = model.dim;
+        int headDim = dim / model.nHeads;
+        int kvDim = headDim * model.nKvHeads;
+        int kvMul = model.nHeads / model.nKvHeads;
+
+        GgufModelLoader.TensorInfo emb = model.tensors.get("token_embd.weight");
+        if (emb != null) readRowAuto(emb, Math.max(0, Math.min(token, model.vocabSize - 1)), x, dim);
+
+        for (int l = 0; l < model.nLayers; l++) {
+            String p = "blk." + l + ".";
+            Zen5TransformerMath.rmsNorm(xb, x, readNormWeight(p + "attn_norm.weight", dim), model.rmsEps);
+            matmul(q, xb, p + "attn_q.weight", dim, dim); addBias(q, p + "attn_q.bias", dim);
+            matmul(k, xb, p + "attn_k.weight", kvDim, dim); addBias(k, p + "attn_k.bias", kvDim);
+            matmul(v, xb, p + "attn_v.weight", kvDim, dim); addBias(v, p + "attn_v.bias", kvDim);
+            Zen5TransformerMath.applyRope(q, pos, headDim, model.ropeTheta);
+            Zen5TransformerMath.applyRope(k, pos, headDim, model.ropeTheta);
+            System.arraycopy(k, 0, keyCache[l], pos * kvDim, kvDim);
+            System.arraycopy(v, 0, valueCache[l], pos * kvDim, kvDim);
+
+            Arrays.fill(attOut, 0f);
+            float scale = (float) (1.0 / Math.sqrt(headDim));
+            float[] scores = new float[pos + 1];
+            for (int h = 0; h < model.nHeads; h++) {
+                int qOff = h * headDim;
+                int kvOff = (h / kvMul) * headDim;
+                for (int t = 0; t <= pos; t++) {
+                    float s = 0f;
+                    int cOff = t * kvDim + kvOff;
+                    for (int i = 0; i < headDim; i++) s += q[qOff + i] * keyCache[l][cOff + i];
+                    scores[t] = s * scale;
+                }
+                Zen5TransformerMath.softmax(scores, pos + 1);
+                for (int t = 0; t <= pos; t++) {
+                    float a = scores[t];
+                    int cOff = t * kvDim + kvOff;
+                    for (int i = 0; i < headDim; i++) attOut[qOff + i] += a * valueCache[l][cOff + i];
+                }
+            }
+            matmul(xb, attOut, p + "attn_output.weight", dim, dim);
+            for (int i = 0; i < dim; i++) x[i] += xb[i];
+
+            Zen5TransformerMath.rmsNorm(xb, x, readNormWeight(p + "ffn_norm.weight", dim), model.rmsEps);
+            matmul(hb, xb, p + "ffn_gate.weight", ffnDim, dim);
+            matmul(hb2, xb, p + "ffn_up.weight", ffnDim, dim);
+            Zen5TransformerMath.swiglu(hb, hb2);
+            matmul(xb, hb, p + "ffn_down.weight", dim, ffnDim);
+            for (int i = 0; i < dim; i++) x[i] += xb[i];
+        }
+
+        Zen5TransformerMath.rmsNorm(x, x, readNormWeight("output_norm.weight", dim), model.rmsEps);
+        String outName = model.tensors.containsKey("output.weight") ? "output.weight" : "token_embd.weight";
+        matmul(logits, x, outName, model.vocabSize, dim);
+
+        int bestId = 100;
+        float bestVal = Float.NEGATIVE_INFINITY;
+        for (int i = 0; i < Math.min(model.vocabSize, 151646); i++) {
+            if (i == 151644) continue;
+            float val = seen.contains(i) ? logits[i] - 1.2f : logits[i];
+            if (val > bestVal) { bestVal = val; bestId = i; }
+        }
+        return bestId;
+    }
+
+    public static synchronized String generateNative(String prompt, int maxNewTokens) {
+        try {
+            ensureLoaded();
+            List<Integer> ids = new ArrayList<>();
+            ids.add(151644);
+            ids.addAll(tokenizer.encodeSimple("system\nDu bist VOLT-PARTNER, ein lokaler KI-Assistent auf Deutsch."));
+            ids.add(151645);
+            ids.add(151644);
+            ids.addAll(tokenizer.encodeSimple("user\n" + prompt));
+            ids.add(151645);
+            ids.add(151644);
+            ids.addAll(tokenizer.encodeSimple("assistant\n"));
+
+            int dim = model.dim;
+            int kvDim = (dim / model.nHeads) * model.nKvHeads;
+            float[] x = new float[dim], xb = new float[dim], q = new float[dim];
+            float[] k = new float[kvDim], v = new float[kvDim], attOut = new float[dim];
+            float[] hb = new float[ffnDim], hb2 = new float[ffnDim];
+            float[] logits = new float[model.vocabSize];
+            Set<Integer> seen = new HashSet<>();
+
+            int pos = 0;
+            int nextToken = ids.get(0);
+            for (int i = 0; i < ids.size() && pos < MAX_SEQ - 1; i++) {
+                nextToken = forwardToken(ids.get(i), pos++, x, xb, q, k, v, attOut, hb, hb2, logits, seen);
+            }
+            List<Integer> generated = new ArrayList<>();
+            for (int step = 0; step < maxNewTokens && pos < MAX_SEQ - 1; step++) {
+                if (nextToken == 151645 || nextToken == 2 || nextToken == 151643 || (maxNewTokens <= 65 && step > 12 && (nextToken == 198 || nextToken == 627))) break;
+                generated.add(nextToken);
+                seen.add(nextToken);
+                nextToken = forwardToken(nextToken, pos++, x, xb, q, k, v, attOut, hb, hb2, logits, seen);
+            }
+            return tokenizer.decode(generated);
+        } catch (Exception e) {
+            return "NATIVE_INFO: " + e.getMessage();
+        }
+    }
+}
+
+
+

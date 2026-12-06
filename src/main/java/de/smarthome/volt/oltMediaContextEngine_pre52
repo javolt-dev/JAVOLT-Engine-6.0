@@ -1,0 +1,176 @@
+package de.smarthome.volt;
+
+import java.awt.*;
+import java.io.*;
+import java.lang.foreign.*;
+import java.lang.invoke.MethodHandle;
+import java.util.concurrent.atomic.AtomicBoolean;
+import javax.swing.*;
+
+public class VoltMediaContextEngine {
+    public static final int FRAME_DELAY_MS = 15; // 66 FPS
+    public static final float TEMPORAL_SMOOTHING = 0.22f; // Knackiges 1:1-Nachziehen ohne Zonen-Schlieren
+
+    public static final AtomicBoolean running = new AtomicBoolean(false);
+    private static volatile float audioEnergy = 0.0f;
+
+    private static final MethodHandle getDC, releaseDC, createCompatibleDC, deleteDC,
+            createCompatibleBitmap, selectObject, deleteObject, bitBlt, getDIBits;
+
+    static {
+        Linker lk = Linker.nativeLinker();
+        SymbolLookup u32 = SymbolLookup.libraryLookup("user32.dll", Arena.global());
+        SymbolLookup g32 = SymbolLookup.libraryLookup("gdi32.dll", Arena.global());
+        getDC = lk.downcallHandle(u32.find("GetDC").orElseThrow(), FunctionDescriptor.of(ValueLayout.ADDRESS, ValueLayout.ADDRESS));
+        releaseDC = lk.downcallHandle(u32.find("ReleaseDC").orElseThrow(), FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.ADDRESS));
+        createCompatibleDC = lk.downcallHandle(g32.find("CreateCompatibleDC").orElseThrow(), FunctionDescriptor.of(ValueLayout.ADDRESS, ValueLayout.ADDRESS));
+        deleteDC = lk.downcallHandle(g32.find("DeleteDC").orElseThrow(), FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS));
+        createCompatibleBitmap = lk.downcallHandle(g32.find("CreateCompatibleBitmap").orElseThrow(), FunctionDescriptor.of(ValueLayout.ADDRESS, ValueLayout.ADDRESS, ValueLayout.JAVA_INT, ValueLayout.JAVA_INT));
+        selectObject = lk.downcallHandle(g32.find("SelectObject").orElseThrow(), FunctionDescriptor.of(ValueLayout.ADDRESS, ValueLayout.ADDRESS, ValueLayout.ADDRESS));
+        deleteObject = lk.downcallHandle(g32.find("DeleteObject").orElseThrow(), FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS));
+        bitBlt = lk.downcallHandle(g32.find("BitBlt").orElseThrow(), FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.JAVA_INT, ValueLayout.JAVA_INT, ValueLayout.JAVA_INT, ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.JAVA_INT, ValueLayout.JAVA_INT, ValueLayout.JAVA_INT));
+        getDIBits = lk.downcallHandle(g32.find("GetDIBits").orElseThrow(), FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.ADDRESS, ValueLayout.JAVA_INT, ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.ADDRESS, ValueLayout.JAVA_INT));
+    }
+
+    public static void attachButton(JButton btn) {
+        for (var al : btn.getActionListeners()) btn.removeActionListener(al);
+        btn.addActionListener(e -> {
+            toggle(VoltWledZoneMapper.DEFAULT_IP);
+            boolean on = running.get();
+            btn.setText(on ? "WLED: LIVE" : "WLED-SYNC");
+            btn.setForeground(on ? new Color(255, 70, 190) : new Color(0, 235, 255));
+            btn.setBorder(BorderFactory.createCompoundBorder(
+                BorderFactory.createLineBorder(on ? new Color(255, 70, 190) : new Color(0, 235, 255), 1),
+                BorderFactory.createEmptyBorder(4, 10, 4, 10)));
+        });
+    }
+
+    public static void toggle(String ip) {
+        if (running.getAndSet(!running.get())) return;
+        new Thread(VoltMediaContextEngine::audioListenerLoop, "Volt-Audio-Bridge").start();
+        new Thread(() -> loop(ip), "Volt-WLED-Live").start();
+    }
+
+    private static void audioListenerLoop() {
+        Process p = null;
+        try {
+            p = new ProcessBuilder("F:\\SmartHome\\volt_engine\\VoltAudioBridge.exe").redirectErrorStream(true).start();
+            try (BufferedReader br = new BufferedReader(new InputStreamReader(p.getInputStream()))) {
+                String line;
+                while (running.get() && (line = br.readLine()) != null) {
+                    try { audioEnergy = Float.parseFloat(line.trim()); } catch (Throwable ignored) {}
+                }
+            }
+        } catch (Throwable ignored) {
+        } finally { if (p != null) p.destroyForcibly(); }
+    }
+
+    private static Color lerpColor(Color cur, Color target, float speed) {
+        int r = (int)(cur.getRed() + (target.getRed() - cur.getRed()) * speed);
+        int g = (int)(cur.getGreen() + (target.getGreen() - cur.getGreen()) * speed);
+        int b = (int)(cur.getBlue() + (target.getBlue() - cur.getBlue()) * speed);
+        return new Color(Math.max(0, Math.min(255, r)), Math.max(0, Math.min(255, g)), Math.max(0, Math.min(255, b)));
+    }
+    private static void captureGdiPixels(int w, int h, MemorySegment bmi, MemorySegment pixelBuf, Color[] tgtLeds) throws Throwable {
+        MemorySegment hdcScreen = (MemorySegment) getDC.invoke(MemorySegment.NULL);
+        MemorySegment hdcMem = (MemorySegment) createCompatibleDC.invoke(hdcScreen);
+        MemorySegment hBmp = (MemorySegment) createCompatibleBitmap.invoke(hdcScreen, w, h);
+        MemorySegment oldObj = (MemorySegment) selectObject.invoke(hdcMem, hBmp);
+        bitBlt.invoke(hdcMem, 0, 0, w, h, hdcScreen, 0, 0, 0x00CC0020);
+        getDIBits.invoke(hdcMem, hBmp, 0, h, pixelBuf, bmi, 0);
+        selectObject.invoke(hdcMem, oldObj);
+        deleteObject.invoke(hBmp);
+        deleteDC.invoke(hdcMem);
+        releaseDC.invoke(MemorySegment.NULL, hdcScreen);
+
+        int padX = Math.max(16, w / 30), padY = Math.max(16, h / 30);
+        for (int i = 0; i < VoltWledZoneMapper.LED_COUNT; i++) {
+            int sx, sy;
+            if (i < 50) {
+                float t = i / 49.0f;
+                sx = padX;
+                sy = (int)((h - padY) - t * (h - 2 * padY));
+            } else if (i < 200) {
+                float t = (i - 50) / 149.0f;
+                sx = (int)(padX + t * (w - 2 * padX));
+                sy = padY;
+            } else if (i < 250) {
+                float t = (i - 200) / 49.0f;
+                sx = (int)((w - padX) - t * (w - 2 * padX));
+                sy = h - padY;
+            } else {
+                float t = (i - 250) / 49.0f;
+                sx = w - padX;
+                sy = (int)(padY + t * (h - 2 * padY));
+            }
+
+            long r = 0, g = 0, b = 0, cnt = 0;
+            for (int dy = -4; dy <= 4; dy += 2) {
+                for (int dx = -4; dx <= 4; dx += 2) {
+                    int x = Math.max(0, Math.min(w - 1, sx + dx));
+                    int y = Math.max(0, Math.min(h - 1, sy + dy));
+                    int bgra = pixelBuf.get(ValueLayout.JAVA_INT, ((long) y * w + x) * 4L);
+                    r += (bgra >> 16) & 0xFF; g += (bgra >> 8) & 0xFF; b += bgra & 0xFF; cnt++;
+                }
+            }
+            float[] hsb = Color.RGBtoHSB((int)(r / cnt), (int)(g / cnt), (int)(b / cnt), null);
+            boolean isLowerOrSide = (i < 50) || (i >= 200);
+            float gamma = isLowerOrSide ? 0.56f : 0.80f;
+            float bri = (float) Math.pow(Math.max(0.10f, hsb[2]), gamma);
+            tgtLeds[i] = Color.getHSBColor(hsb[0], Math.min(1.0f, hsb[1] * 1.30f), Math.min(1.0f, bri));
+        }
+    }
+
+    private static void loop(String ip) {
+        Dimension dim = Toolkit.getDefaultToolkit().getScreenSize();
+        int w = dim.width, h = dim.height;
+
+        Color[] curLeds = new Color[VoltWledZoneMapper.LED_COUNT];
+        Color[] tgtLeds = new Color[VoltWledZoneMapper.LED_COUNT];
+        java.util.Arrays.fill(curLeds, Color.BLACK);
+        java.util.Arrays.fill(tgtLeds, Color.BLACK);
+
+        float smoothBass = 0.25f, autoMax = 0.015f;
+        long lastCap = 0;
+
+        try (Arena arena = Arena.ofConfined()) {
+            MemorySegment bmi = arena.allocate(40);
+            bmi.set(ValueLayout.JAVA_INT, 0, 40);
+            bmi.set(ValueLayout.JAVA_INT, 4, w);
+            bmi.set(ValueLayout.JAVA_INT, 8, -h);
+            bmi.set(ValueLayout.JAVA_SHORT, 12, (short) 1);
+            bmi.set(ValueLayout.JAVA_SHORT, 14, (short) 32);
+            MemorySegment pixelBuf = arena.allocate((long) w * h * 4L);
+
+            while (running.get()) {
+                try {
+                    long now = System.currentTimeMillis();
+                    if (VoltWledZoneMapper.isAmbilightMode()) {
+                        if (now - lastCap > FRAME_DELAY_MS) {
+                            captureGdiPixels(w, h, bmi, pixelBuf, tgtLeds);
+                            lastCap = now;
+                        }
+                        for (int i = 0; i < VoltWledZoneMapper.LED_COUNT; i++) {
+                            curLeds[i] = lerpColor(curLeds[i], tgtLeds[i], TEMPORAL_SMOOTHING);
+                        }
+                        VoltWledZoneMapper.sendPerLedArray(ip, curLeds);
+
+                    } else if (VoltWledZoneMapper.isMusicMode()) {
+                        float p = audioEnergy;
+                        if (p > 0.001f) {
+                            if (p > autoMax) autoMax = p;
+                            else autoMax = Math.max(0.008f, autoMax * 0.993f);
+                        }
+                        float norm = (p > 0.001f) ? Math.min(1.0f, p / autoMax) : 0.15f;
+                        smoothBass = norm > smoothBass ? (smoothBass * 0.50f + norm * 0.50f) : (smoothBass * 0.84f + norm * 0.16f);
+                        VoltWledZoneMapper.sendMusicFrame(ip, smoothBass);
+
+                    } else {
+                        VoltWledZoneMapper.sendSolidColor(ip, VoltWledZoneMapper.getStaticColor());
+                    }
+                    Thread.sleep(FRAME_DELAY_MS);
+                } catch (Throwable ignored) {}
+            }
+        }
+    }
+}
